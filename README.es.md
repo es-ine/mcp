@@ -26,7 +26,7 @@ Un servidor del [Model Context Protocol](https://modelcontextprotocol.io) para l
 
 Da a tu asistente de IA acceso directo a las estadísticas oficiales del INE.
 
-Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, Zed y otros) consulte la API JSON pública del **INE** (Instituto Nacional de Estadística, Statistics Spain). Pregunta en lenguaje natural, por ejemplo *"¿Cuál fue la tasa de paro de los hombres en Murcia en los últimos cuatro trimestres?"*, y el asistente encontrará la operación estadística adecuada, elegirá la tabla, resolverá los filtros y responderá con las cifras y un enlace a la tabla oficial del INE.
+Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, opencode, Zed y otros) consulte la API JSON pública del **INE** (Instituto Nacional de Estadística, Statistics Spain). Pregunta en lenguaje natural, por ejemplo *"¿Cuál fue la tasa de paro de los hombres en Murcia en los últimos cuatro trimestres?"*, y el asistente encontrará la operación estadística adecuada, elegirá la tabla, resolverá los filtros y responderá con las cifras y un enlace a la tabla oficial del INE.
 
 | | |
 | --- | --- |
@@ -183,6 +183,23 @@ Algunos clientes usan un formato distinto:
 [mcp_servers.ine]
 command = "uv"
 args = ["run", "--directory", "/path/to/ine-mcp", "ine-mcp"]
+```
+
+</details>
+
+<details>
+<summary>opencode (<code>~/.config/opencode/opencode.jsonc</code>): clave <code>mcp</code> con <code>type</code> y un array de comando</summary>
+
+```json
+{
+	"mcp": {
+		"ine": {
+			"type": "local",
+			"command": ["uv", "run", "--directory", "/path/to/ine-mcp", "ine-mcp"],
+			"enabled": true
+		}
+	}
+}
 ```
 
 </details>

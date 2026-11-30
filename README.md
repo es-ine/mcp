@@ -26,7 +26,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for the publi
 
 Give your AI assistant direct access to Statistics Spain's official statistics.
 
-This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, Zed and others) query the public JSON API of the **INE** (Instituto Nacional de Estadística, Statistics Spain). Ask in plain language, for example *"What was the unemployment rate for men in Murcia over the last four quarters?"*, and the assistant will find the right statistical operation, choose the table, resolve the filters and answer with the figures and a link to the official INE table.
+This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, opencode, Zed and others) query the public JSON API of the **INE** (Instituto Nacional de Estadística, Statistics Spain). Ask in plain language, for example *"What was the unemployment rate for men in Murcia over the last four quarters?"*, and the assistant will find the right statistical operation, choose the table, resolve the filters and answer with the figures and a link to the official INE table.
 
 | | |
 | --- | --- |
@@ -183,6 +183,23 @@ Some clients use a different format:
 [mcp_servers.ine]
 command = "uv"
 args = ["run", "--directory", "/path/to/ine-mcp", "ine-mcp"]
+```
+
+</details>
+
+<details>
+<summary>opencode (<code>~/.config/opencode/opencode.jsonc</code>): an <code>mcp</code> key with <code>type</code> and a command array</summary>
+
+```json
+{
+	"mcp": {
+		"ine": {
+			"type": "local",
+			"command": ["uv", "run", "--directory", "/path/to/ine-mcp", "ine-mcp"],
+			"enabled": true
+		}
+	}
+}
 ```
 
 </details>
