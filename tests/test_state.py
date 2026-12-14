@@ -24,14 +24,15 @@
 # "AS IS", WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND. 
 # See the license for specific terms. 
 # ------------------------------------------------------------------------------ 
-
-"""Unit tests for ine_mcp.state (flow enforcement, tv validation, sessions)."""
+"""Unit tests for ine_mcp.state (shared catalogs and stateless tv validation)."""
 
 from ine_mcp.state import (
     EmptyOperationsRegistry,
-    FlowState,
     OperationsCatalog,
-    SessionStore,
+    TablesCatalog,
+    build_source,
+    check_tv_format,
+    diagnose_tv,
 )
 
 
@@ -45,28 +46,9 @@ class FakeClock:
         return self.now
 
 
-class FakeCtx:
-    """Stand-in for the MCP Context carrying HTTP headers."""
-
-    def __init__(self, session_id=None) -> None:
-        self.headers = {"mcp-session-id": session_id} if session_id else {}
-
-
-class BrokenCtx:
-    """Context whose 'headers' attribute raises (e.g. stdio transport)."""
-
-    @property
-    def headers(self):
-        raise RuntimeError("no headers over stdio")
-
-
-def prepared_state() -> FlowState:
-    """A state in which steps 2, 3 and 4 were completed for table 'T'."""
-    state = FlowState()
-    state.register_tables("25", [{"Id": 1, "Nombre": "Some table"}, {"Id": "T", "Nombre": "Table T"}])
-    state.register_groups("T", [{"Id": 70}])
-    state.register_values("T", [{"Id": 31, "FK_Variable": 115}, {"Id": 452, "FK_Variable": 18}])
-    return state
+# Metadata of a table 'T': variable 70 whose values use FK_Variable 115, and variable 18.
+GROUP_IDS = {"70", "18"}
+VALUES = [{"Id": 31, "FK_Variable": 115}, {"Id": 452, "FK_Variable": 18}]
 
 
 # ---------------------------------------------------------------------------
@@ -95,82 +77,15 @@ def test_catalog_ignores_malformed_items():
 
 
 # ---------------------------------------------------------------------------
-# FlowState.verify_flow
-# ---------------------------------------------------------------------------
-
-def test_verify_flow_blocks_step_3_without_step_2():
-    blocked = FlowState().verify_flow("T", 3)
-    assert blocked["required_step"] == 2
-    assert blocked["error"].startswith("BLOCKED")
-
-
-def test_verify_flow_blocks_step_4_without_step_3():
-    state = FlowState()
-    state.register_tables("25", [{"Id": "T"}])
-    assert state.verify_flow("T", 4)["required_step"] == 3
-
-
-def test_verify_flow_blocks_step_5_without_step_4():
-    state = FlowState()
-    state.register_tables("25", [{"Id": "T"}])
-    state.register_groups("T", [{"Id": 70}])
-    assert state.verify_flow("T", 5)["required_step"] == 4
-
-
-def test_verify_flow_allows_each_step_when_previous_ones_are_done():
-    state = prepared_state()
-    assert state.verify_flow("T", 3) is None
-    assert state.verify_flow("T", 4) is None
-    assert state.verify_flow("T", 5) is None
-
-
-def test_has_group():
-    state = prepared_state()
-    assert state.has_group("T", "70") is True
-    assert state.has_group("T", "71") is False
-    assert state.has_group("OTHER", "70") is False
-
-
-# ---------------------------------------------------------------------------
-# FlowState.validate_tv
-# ---------------------------------------------------------------------------
-
-def test_validate_tv_accepts_valid_filters():
-    state = prepared_state()
-    assert state.validate_tv("T", ["115:31", "18:452", "18:"]) is None
-
-
-def test_validate_tv_rejects_bad_format_even_without_values():
-    assert "does not match format" in FlowState().validate_tv("T", ["abc"])
-    assert FlowState().validate_tv("T", ["115:31"]) is None   # nothing to check against
-
-
-def test_validate_tv_detects_group_id_used_instead_of_fk_variable():
-    error = prepared_state().validate_tv("T", ["70:31"])
-    assert error.startswith("FATAL ERROR IN FILTER")
-
-
-def test_validate_tv_allows_group_id_that_is_also_a_real_fk_variable():
-    state = FlowState()
-    state.register_groups("T", [{"Id": 115}])
-    state.register_values("T", [{"Id": 31, "FK_Variable": 115}])
-    assert state.validate_tv("T", ["115:31"]) is None
-
-
-def test_validate_tv_rejects_unknown_variable_and_unknown_value():
-    state = prepared_state()
-    assert "was not found" in state.validate_tv("T", ["999:1"])
-    assert "does not exist" in state.validate_tv("T", ["115:99"])
-
-
-# ---------------------------------------------------------------------------
-# FlowState.build_source
+# TablesCatalog and build_source
 # ---------------------------------------------------------------------------
 
 def test_build_source_includes_operation_table_url_filters_and_period():
-    catalog = OperationsCatalog()
-    catalog.register([{"Id": 25, "Codigo": "IPC", "Nombre": "Consumer Price Index"}])
-    source = prepared_state().build_source("T", ["115:31"], "latest", catalog)
+    operations = OperationsCatalog()
+    operations.register([{"Id": 25, "Codigo": "IPC", "Nombre": "Consumer Price Index"}])
+    tables = TablesCatalog()
+    tables.register("25", [{"Id": 1, "Nombre": "Some table"}, {"Id": "T", "Nombre": "Table T"}])
+    source = build_source("T", ["115:31"], "latest", tables, operations)
     assert source["operation"] == {"id": "25", "name": "Consumer Price Index"}
     assert source["table"]["name"] == "Table T"
     assert source["table"]["url"].endswith("t=T")
@@ -178,32 +93,53 @@ def test_build_source_includes_operation_table_url_filters_and_period():
     assert source["period"] == "latest"
 
 
+def test_build_source_for_a_table_never_listed_keeps_the_url():
+    source = build_source("T", [], "latest", TablesCatalog(), OperationsCatalog())
+    assert source["table"] == {"id": "T", "name": None,
+                               "url": "https://www.ine.es/jaxiT3/Tabla.htm?t=T"}
+    assert source["operation"] == {"id": None, "name": None}
+
+
+def test_tables_catalog_ignores_malformed_items():
+    tables = TablesCatalog()
+    tables.register("25", [None, {"Nombre": "no id"}])
+    assert tables.get("anything") == {}
+
+
 # ---------------------------------------------------------------------------
-# SessionStore
+# check_tv_format
 # ---------------------------------------------------------------------------
 
-def test_sessions_are_isolated_by_session_id():
-    store = SessionStore()
-    a1, a2, b = store.get_state(FakeCtx("a")), store.get_state(FakeCtx("a")), store.get_state(FakeCtx("b"))
-    assert a1 is a2
-    assert a1 is not b
+def test_check_tv_format_accepts_valid_filters():
+    assert check_tv_format(["115:31", "18:452", "18:", " 3:1 "]) is None
 
 
-def test_default_state_is_used_without_context_or_headers():
-    store = SessionStore()
-    default = store.get_state(None)
-    assert store.get_state(FakeCtx()) is default
-    assert store.get_state(BrokenCtx()) is default
+def test_check_tv_format_rejects_malformed_filters():
+    for bad in ["abc", "115", ":31", "115:31:2", "a:1"]:
+        assert "does not match format" in check_tv_format([bad])
 
 
-def test_least_recently_used_session_is_evicted():
-    store = SessionStore(max_sessions=2)
-    first = store.get_state(FakeCtx("a"))
-    store.get_state(FakeCtx("b"))
-    store.get_state(FakeCtx("a"))          # 'a' becomes the most recently used
-    store.get_state(FakeCtx("c"))          # evicts 'b'
-    assert store.get_state(FakeCtx("a")) is first
-    assert len(store._sessions) == 2
+# ---------------------------------------------------------------------------
+# diagnose_tv
+# ---------------------------------------------------------------------------
+
+def test_diagnose_tv_accepts_valid_filters():
+    assert diagnose_tv("T", ["115:31", "18:452", "18:"], GROUP_IDS, VALUES) is None
+
+
+def test_diagnose_tv_detects_group_id_used_instead_of_fk_variable():
+    error = diagnose_tv("T", ["70:31"], GROUP_IDS, VALUES)
+    assert "instead of 'FK_Variable'" in error
+
+
+def test_diagnose_tv_allows_group_id_that_is_also_a_real_fk_variable():
+    # Variable 18 is both a group Id and the FK_Variable of its values.
+    assert diagnose_tv("T", ["18:452"], GROUP_IDS, VALUES) is None
+
+
+def test_diagnose_tv_rejects_unknown_variable_and_unknown_value():
+    assert "is not a variable" in diagnose_tv("T", ["999:1"], GROUP_IDS, VALUES)
+    assert "does not exist" in diagnose_tv("T", ["115:99"], GROUP_IDS, VALUES)
 
 
 # ---------------------------------------------------------------------------

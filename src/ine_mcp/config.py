@@ -40,18 +40,41 @@ HTTP_PORT_RAW = os.getenv("MCP_PORT", "8000")
 # Public URL template of an INE table (used to build the 'source' object).
 INE_TABLE_URL = "https://www.ine.es/jaxiT3/Tabla.htm?t={table_id}"
 
+# Per-call data budget for step 5, in characters of indented INE JSON (env var INE_MAX_DATA_CHARS).
+try:
+    MAX_DATA_CHARS = int(os.getenv("INE_MAX_DATA_CHARS", "100000"))
+    if MAX_DATA_CHARS <= 0:
+        raise ValueError
+except ValueError:
+    raise SystemExit("INE_MAX_DATA_CHARS must be a positive integer.") from None
+
+# Final message that must close every answer that cites INE data, in the language of the
+# user's question. '[FUENTES]' / '[SOURCES]' is a placeholder the agent replaces with the sources.
+# The Spanish text is the original; other languages translate it faithfully.
+INE_DISCLAIMER = (
+    "Esta respuesta contiene datos oficiales del INE, puede comprobarlos en:\n"
+    "[FUENTES]\n"
+    "El INE no puede garantizar que estos datos respondan exactamente a su pregunta, "
+    "ni se hace responsable de los comentarios o conclusiones añadidos por el agente "
+    "de IA que está utilizando."
+)
+INE_DISCLAIMER_EN = (
+    "This answer contains official INE data, which you can check at:\n"
+    "[SOURCES]\n"
+    "INE cannot guarantee that this data answers your question exactly, nor is it "
+    "responsible for the comments or conclusions added by the AI agent you are using."
+)
+
 # Seconds the operations/tables catalogs are cached in memory.
 CATALOG_TTL = 6 * 3600
 
 # Seconds an operation that returned no tables is remembered (avoids retry loops).
 EMPTY_OPERATION_TTL = 15 * 60
 
-# Maximum number of MCP sessions kept in memory (least recently used are evicted).
-MAX_SESSIONS = 1000
-# HTTP header that carries the MCP session id over Streamable HTTP.
-SESSION_ID_HEADER = "mcp-session-id"
-# Session key used when the transport carries no session id (e.g. stdio).
-DEFAULT_SESSION_KEY = "default"
+# Seconds the metadata of a table (variables and their values) is kept in memory.
+# Short on purpose: some tables carry tens of MB of values, and expired entries are
+# removed from memory (see TTLCache), so memory stays bounded by recent activity.
+METADATA_TTL = 15 * 60
 
 _FALLBACK_INSTRUCTIONS = "Use official INE tools to query statistical data."
 

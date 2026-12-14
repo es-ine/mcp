@@ -33,7 +33,7 @@ inputs safe against malformed data and ReDoS.
 
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SelectOperationInput(BaseModel):
@@ -144,7 +144,14 @@ class TableGroupFilterItem(BaseModel):
         extra="forbid",
     )
 
-    table_id: str = Field(..., description="Table code (e.g. '50913').")
+    table_id: str = Field(
+        ...,
+        description="Table code (e.g. '50913').",
+        min_length=1,
+        max_length=20,
+        pattern=r"^\d+$",
+    )
+    
     query_filter: Optional[str] = Field(
         default=None,
         description=(
@@ -182,8 +189,20 @@ class TableValueFilterItem(BaseModel):
         extra="forbid",
     )
 
-    table_id: str = Field(..., description="Table code (e.g. '59583').")
-    group_id: str = Field(..., description="Group or variable ID of the table (e.g. '70').")
+    table_id: str = Field(
+        ...,
+        description="Table code (e.g. '59583').",
+        min_length=1,
+        max_length=20,
+        pattern=r"^\d+$",
+    )
+    group_id: str = Field(
+        ...,
+        description="Group or variable ID of the table (e.g. '70').",
+        min_length=1,
+        max_length=20,
+        pattern=r"^\d+$",
+    )
     queries: Optional[list[str]] = Field(
         default=None,
         description=(
@@ -228,7 +247,8 @@ class TableDataFilterItem(BaseModel):
         ...,
         description="Table identification code (e.g. '76150').",
         min_length=1,
-        max_length=100,
+        max_length=20,
+        pattern=r"^\d+$",
     )
     tv: list[str] = Field(
         ...,
@@ -249,6 +269,16 @@ class TableDataFilterItem(BaseModel):
         max_length=50,
         pattern=r"^\d{8}(:(\d{8})?)?(,\d{8}(:(\d{8})?)?)*$",
     )
+
+    @field_validator("date")
+    @classmethod
+    def _ranges_in_order(cls, value: Optional[str]) -> Optional[str]:
+        """Rejects ranges whose start is after their end (INE answers them with HTTP 500)."""
+        for part in (value or "").split(","):
+            start, _, end = part.partition(":")
+            if start and end and start > end:
+                raise ValueError(f"Date range '{part}' starts after it ends: use 'YYYYMMDD:YYYYMMDD' with start <= end.")
+        return value
 
 
 class SelectMultipleTableDataInput(BaseModel):

@@ -68,6 +68,9 @@ _MAX_CONCURRENCY = 8
 # Transient HTTP status codes worth retrying.
 _RETRYABLE_STATUSES = (429, 502, 503, 504)
 
+# Upper bound (seconds) for a 'Retry-After' delay requested by INE.
+_MAX_RETRY_AFTER = 10.0
+
 ParamsType = Union[dict[str, Any], Sequence[tuple[str, Any]], None]
 
 
@@ -114,7 +117,19 @@ class INEClient:
             )
         return self._http
 
-    async def get(self, endpoint: str, params: ParamsType = None, retries: int = 3) -> Any:
+    def _retry_delay(self, attempt: int, resp: Optional[httpx.Response] = None) -> float:
+        """Seconds to wait before the next attempt (honours a numeric 'Retry-After')."""
+        delay = self._backoff_base * 2 ** attempt
+        if resp is not None and self._backoff_base > 0:
+            try:
+                delay = max(delay, min(float(resp.headers.get("Retry-After", "")), _MAX_RETRY_AFTER))
+            except ValueError:
+                pass
+        return delay
+
+    async def get(
+        self, endpoint: str, params: ParamsType = None, retries: int = 3, ttl: int = 0
+    ) -> Any:
         """
         Performs a GET request to the INE API (shared client, limited
         concurrency, and retries with exponential backoff on transient failures).
@@ -124,6 +139,8 @@ class INEClient:
             params: Optional query string parameters (dict or list of tuples)
             retries: Maximum number of attempts for 429/502/503/504, timeouts, and
                 connection errors
+            ttl: Seconds to cache a NON-empty response (0 = no cache). Used for
+                table metadata (variables and values), which is public and stable.
 
         Returns:
             JSON response from the API (list or dict)
@@ -133,6 +150,21 @@ class INEClient:
             httpx.TimeoutException: If the request times out across all attempts
             ValueError: If the response is not valid JSON
         """
+        key = None
+        if ttl > 0:
+            items = params.items() if isinstance(params, dict) else (params or ())
+            key = ("GET", endpoint, tuple(sorted((str(k), str(v)) for k, v in items)))
+            cached = self._cache.get(key, ttl)
+            if cached is not None:
+                return cached
+
+        result = await self._get_with_retries(endpoint, params, retries)
+        if key is not None and result:
+            self._cache.set(key, result, ttl)
+        return result
+
+    async def _get_with_retries(self, endpoint: str, params: ParamsType, retries: int) -> Any:
+        """Performs the GET request itself, retrying transient failures."""
         url = f"{self._base_url}/{endpoint}"
         retries = max(1, retries)
         for attempt in range(retries):
@@ -141,14 +173,14 @@ class INEClient:
                 async with self._sem:
                     resp = await self._get_http_client().get(url, params=params or None)
                 if resp.status_code in _RETRYABLE_STATUSES and not last_attempt:
-                    await asyncio.sleep(self._backoff_base * 2 ** attempt)
+                    await asyncio.sleep(self._retry_delay(attempt, resp))
                     continue
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TimeoutException, httpx.ConnectError):
                 if last_attempt:
                     raise
-                await asyncio.sleep(self._backoff_base * 2 ** attempt)
+                await asyncio.sleep(self._retry_delay(attempt))
         raise RuntimeError("INEClient.get: retry loop finished without result")  # unreachable
 
     async def _get_all_pages_without_cache(
@@ -240,7 +272,7 @@ class INEClient:
 
         result = await self._get_all_pages_without_cache(endpoint, params, max_pages)
         if result:
-            self._cache.set(key, result)
+            self._cache.set(key, result, ttl)
         return list(result)
 
 
@@ -248,9 +280,11 @@ class INEClient:
 _default_client = INEClient()
 
 
-async def ine_get(endpoint: str, params: ParamsType = None, retries: int = 3) -> Any:
+async def ine_get(
+    endpoint: str, params: ParamsType = None, retries: int = 3, ttl: int = 0
+) -> Any:
     """Module-level shortcut for INEClient.get using the shared default client."""
-    return await _default_client.get(endpoint, params, retries)
+    return await _default_client.get(endpoint, params, retries, ttl)
 
 
 async def ine_get_all_pages(
@@ -263,55 +297,103 @@ async def ine_get_all_pages(
     return await _default_client.get_all_pages(endpoint, params, max_pages, ttl)
 
 
-def handle_api_error(e: Exception) -> str:
+# Next step given to the assistant when INE itself failed. It must never be
+# read as "the data does not exist".
+_RETRY_ADVICE = (
+    "Repeat this same call once. If it fails again, tell the user that the INE API is "
+    "temporarily unavailable and to try again later. Do not say that the information does "
+    "not exist, and do not use other sources."
+)
+# For failures the client retries itself (429, 502/503/504, timeouts, connection errors).
+RETRY_NEXT_STEP = (
+    "This is a failure of the INE API, NOT a lack of data. The server already retried "
+    "automatically. " + _RETRY_ADVICE
+)
+# For failures the client does not retry (HTTP 500, invalid responses, empty catalog).
+UNRETRIED_NEXT_STEP = "This is a failure of the INE API, NOT a lack of data. " + _RETRY_ADVICE
+
+# INE answers HTTP 500 both when it fails and when it does not recognise an identifier.
+_AMBIGUOUS_500 = (
+    "INE answers HTTP 500 both for internal failures and for identifiers it does not "
+    "recognise, so check that every identifier comes from a previous tool response."
+)
+
+
+def describe_api_error(e: Exception) -> dict:
     """
-    Converts API exceptions into clear, actionable error messages.
+    Converts an exception into a structured, actionable error.
+
+    Every error carries:
+    - error: human-readable message.
+    - status: machine-readable category ('rate_limited', 'unavailable', 'timeout',
+      'upstream_error', 'not_found', 'bad_request', 'invalid_response', 'unexpected').
+    - retryable: True when the failure is on INE's side and repeating the call may
+      succeed; False when the request itself must change.
+    - http_status: HTTP status code, when there is one.
+    - next_step: what the assistant should do now (only for INE-side failures).
 
     Args:
         e: Caught exception
-
-    Returns:
-        Error message formatted as a string
     """
     if isinstance(e, httpx.HTTPStatusError):
-        status = e.response.status_code
-        if status == 404:
-            return (
-                "Error 404: Resource not found. "
-                "Check that the operation or table identifier is correct. "
-                "Use 'ine_select_operation' to view available operations."
-            )
-        if status == 400:
-            return (
-                "Error 400: Bad request. "
-                "Review the sent parameters (identifiers, filters, etc.)."
-            )
-        if status == 429:
-            return "Error 429: Too many requests. Wait a few seconds before retrying."
-        if status >= 500:
-            return (
-                f"Error {status}: Internal failure in INE servers. "
-                "Please try again later."
-            )
-        return f"HTTP Error {status}: {e.response.text[:200]}"
+        code = e.response.status_code
+        if code == 404:
+            return {
+                "error": ("Error 404: INE does not know this resource. Check that the "
+                          "operation or table identifier comes from a previous tool response."),
+                "status": "not_found", "retryable": False, "http_status": code,
+            }
+        if code == 400:
+            return {
+                "error": "Error 400: Bad request. Review the identifiers and filters sent.",
+                "status": "bad_request", "retryable": False, "http_status": code,
+            }
+        if code == 429:
+            return {
+                "error": "Error 429: INE is limiting the number of requests (too many requests).",
+                "status": "rate_limited", "retryable": True, "http_status": code,
+                "next_step": RETRY_NEXT_STEP,
+            }
+        if code == 500:
+            return {
+                "error": f"Error 500: INE could not answer the request. {_AMBIGUOUS_500}",
+                "status": "upstream_error", "retryable": True, "http_status": code,
+                "next_step": UNRETRIED_NEXT_STEP,
+            }
+        if code > 500:
+            return {
+                "error": f"Error {code}: INE servers are temporarily unavailable.",
+                "status": "unavailable", "retryable": True, "http_status": code,
+                "next_step": RETRY_NEXT_STEP,
+            }
+        return {
+            "error": f"HTTP error {code}: {e.response.text[:200]}",
+            "status": "unexpected", "retryable": False, "http_status": code,
+        }
 
     if isinstance(e, httpx.TimeoutException):
-        return (
-            "Error: Timeout. The INE API took too long to respond. "
-            "Please try again or reduce the number of requested results."
-        )
+        return {
+            "error": ("Timeout: the INE API took too long to respond. If the request is "
+                      "large, narrowing it (fewer filters or periods) also helps."),
+            "status": "timeout", "retryable": True, "next_step": RETRY_NEXT_STEP,
+        }
 
-    if isinstance(e, httpx.ConnectError):
-        return (
-            "Connection error: Cannot reach the INE API. "
-            "Check your internet connection."
-        )
+    if isinstance(e, (httpx.ConnectError, httpx.NetworkError)):
+        return {
+            "error": "Connection error: Cannot reach the INE API. Check your internet connection.",
+            "status": "unavailable",
+            "retryable": True,
+            "next_step": RETRY_NEXT_STEP,
+        }
 
     if isinstance(e, json.JSONDecodeError):
-        return (
-            "Error: The INE API returned a response that is not valid JSON "
-            "(possibly an unexpected redirect or error page). "
-            "Please try again; if it persists, check the identifier used."
-        )
+        return {
+            "error": ("The INE API returned a response that is not valid JSON "
+                      "(possibly an error page)."),
+            "status": "invalid_response", "retryable": True, "next_step": UNRETRIED_NEXT_STEP,
+        }
 
-    return f"Unexpected error ({type(e).__name__}): {str(e)}"
+    return {
+        "error": f"Unexpected error ({type(e).__name__}): {e}",
+        "status": "unexpected", "retryable": False,
+    }

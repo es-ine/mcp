@@ -32,10 +32,10 @@ Entry point of the package. The server logic is split into modules:
 - client.py / cache.py: HTTP client for the INE API and TTL cache.
 - utils.py: tolerant literal filtering of API responses.
 - models.py: Pydantic input models of the tools.
-- state.py: flow state, session store and validation of the 5-step flow.
+- state.py: shared catalogs (public data) and stateless validation of 'tv' filters.
 - tools.py: the MCP server instance and the five tools.
 
-Available tools (mandatory flow order):
+Available tools (recommended order):
 1. ine_select_operation: List or search available statistical operations
    (matches against operation names AND descriptions).
 2. ine_select_multiple_tables: Search statistical tables in parallel for multiple operations.
@@ -43,14 +43,19 @@ Available tools (mandatory flow order):
 4. ine_select_multiple_values: Get values for multiple groups in parallel.
 5. ine_select_multiple_table_data: Extract data observations applying 'tv' filters (FK_Variable:Id).
 
-This server ENFORCES instructions via code (not just stating them):
-- Flow order: Each step is blocked if preceding steps have not been completed.
-- 'tv' Filters: Format and existence verified against values actually queried in session.
+The server keeps no per-client state, so it works the same with any client,
+any MCP protocol version and any number of replicas. It does not enforce the
+order of the steps: every tool accepts any query. It relies on validation and
+clear errors instead:
+- Identifiers: only malformed identifiers and identifiers INE does not know are
+  rejected; the error says which one is wrong and which step returns valid ones.
+  An identifier that exists is accepted even if it does not fit the question.
+- 'tv' Filters: format checked before calling INE; wrong pairs are explained.
+- Errors: every error carries 'status' and 'retryable', so an INE failure
+  (429, outage, timeout) is never confused with "there is no data".
 - Period: Default applies latest available data automatically (nult=1) if omitted.
 - Source: Every returned result includes the 'source' object (operation, table with public URL, applied filters).
 - Missing data: Errors/empty responses include procedure to follow ('next_step').
-
-Strict mode is ALWAYS active and cannot be disabled.
 """
 
 from .config import HTTP_HOST, HTTP_PORT_RAW, MCP_TRANSPORT
@@ -74,7 +79,8 @@ def main() -> None:
         port = int(HTTP_PORT_RAW)
     except ValueError:
         raise SystemExit(f"MCP_PORT='{HTTP_PORT_RAW}' is not valid: use a port number.") from None
-    mcp.run(transport="streamable-http", host=HTTP_HOST, port=port)
+    # No per-client state: run stateless, so any replica can answer any request.
+    mcp.run(transport="streamable-http", host=HTTP_HOST, port=port, stateless_http=True)
 
 
 if __name__ == "__main__":

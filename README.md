@@ -26,7 +26,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for the publi
 
 Give your AI assistant direct access to Statistics Spain's official statistics.
 
-This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, Zed and others) query the public JSON API of the **INE** (Instituto Nacional de Estadística, Statistics Spain). Ask in plain language, for example *"What was the unemployment rate for men in Murcia over the last four quarters?"*, and the assistant will find the right statistical operation, choose the table, resolve the filters and answer with the figures and a link to the official INE table.
+This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, opencode, Zed and others) query the public JSON API of the **INE** (Instituto Nacional de Estadística, Statistics Spain). Ask in plain language, for example *"What was the unemployment rate for men in Murcia over the last four quarters?"*, and the assistant will find the right statistical operation, choose the table, resolve the filters and answer with the figures and a link to the official INE table.
 
 | | |
 | --- | --- |
@@ -40,8 +40,8 @@ This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemin
 **Why use it**
 
 - **Real data, not memory.** Every figure is fetched from INE's API at request time.
-- **A guided path.** Five tools must be called in order; the server rejects skipped steps and identifiers it never returned.
-- **Always sourced.** Each result includes the operation, the table, its public URL and the filters applied.
+- **A guided path, not a locked one.** Five tools, meant to be called in order: each one returns the identifiers the next one needs. The server does not enforce the order, so any tool accepts any query.
+- **Always sourced.** Each result includes the table ID, its public URL, the filters and the period applied, plus INE's final message (with the sources) that must close every answer; the operation and the table name are added when the server listed that table in step 2.
 - **Quick.** Every step takes several requests at once and resolves them in parallel.
 
 ## Contents
@@ -53,7 +53,6 @@ This server lets any MCP client (Claude, Codex, Cursor, VS Code, Windsurf, Gemin
   - [Connect a client](#connect-a-client)
 - [Example questions](#example-questions)
 - [Available tools](#available-tools)
-  - [Enforced order](#enforced-order)
 - [Available operations](#available-operations)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
@@ -187,6 +186,23 @@ args = ["run", "--directory", "/path/to/ine-mcp", "ine-mcp"]
 
 </details>
 
+<details>
+<summary>opencode (<code>~/.config/opencode/opencode.jsonc</code>): an <code>mcp</code> key with <code>type</code> and a command array</summary>
+
+```json
+{
+	"mcp": {
+		"ine": {
+			"type": "local",
+			"command": ["uv", "run", "--directory", "/path/to/ine-mcp", "ine-mcp"],
+			"enabled": true
+		}
+	}
+}
+```
+
+</details>
+
 ## Example questions
 
 - "What was the CPI rate in Madrid over the last year?"
@@ -242,20 +258,9 @@ sequenceDiagram
     S-->>A: observations + source (table URL, filters, period)
 ```
 
-Each step only accepts identifiers returned by the previous ones; if a step is skipped, the server answers `BLOCKED`.
+Each step returns the identifiers the next one needs. The order is recommended, not enforced: any tool can be called with any identifiers. An identifier INE does not know is rejected with an explanation.
 
 All five tools are annotated `readOnlyHint` and `openWorldHint`. The first four are also marked idempotent.
-
-### Enforced order
-
-The sequence is checked in code, and the check cannot be switched off. A call that arrives too early returns an error that starts with `BLOCKED`, names the missing step and says what to call next.
-
-| Step | Accepted only if |
-| --- | --- |
-| 2 | The operation ID or code exists in the operations catalogue. |
-| 3 | The table was returned by step 2. |
-| 4 | The table's variables were queried in step 3 and `group_id` is one of them. |
-| 5 | Steps 2 to 4 are complete for the table, and every `tv` filter is well formed and matches a value returned by step 4. |
 
 ## Available operations
 
@@ -271,11 +276,19 @@ The server is a small package under `src/ine_mcp/`:
 | --- | --- |
 | `server.py` | Entry point (`ine-mcp`) and transport selection. |
 | `tools.py` | The MCP server instance and the five tools. |
-| `state.py` | Per-session flow state and validation of the five-step order and `tv` filters. |
-| `client.py`, `cache.py` | HTTP client for the INE API and in-memory TTL cache. |
+| `state.py` | Shared catalogues of public data (operations, tables) and stateless validation of `tv` filters. |
+| `client.py`, `cache.py` | HTTP client for the INE API (retries, cache, structured errors) and in-memory TTL cache. |
 | `models.py`, `utils.py`, `config.py` | Input models, response filtering and configuration. |
 
 `Resources/ine_mcp_instructions.md` is the usage guide the server sends to the client; it is bundled into the package.
+
+`skills/workflow/SKILL.md` is the same workflow as an [Agent Skill](https://agentskills.io). It is optional: connecting the server is enough, because the server already sends these rules to the client. Installing the skill only helps the assistant reach for INE earlier. It is not loaded through MCP; install it in your client:
+
+- **Claude (web, desktop, mobile):** zip the `skills/workflow` folder and upload it in the skills section of the settings.
+- **Claude Code:** copy `skills/workflow` into `.claude/skills/` (project) or `~/.claude/skills/` (all projects).
+- **Other clients:** copy it into the client's skills directory.
+
+The server instructions are the source of truth; `tests/test_skill.py` checks that the skill follows the format and does not drift from them.
 
 Run the tests:
 
@@ -289,12 +302,13 @@ uv run pytest
 | --- | --- |
 | The server does not appear in the client | Check that `/path/to/ine-mcp` is absolute, then restart the client completely. |
 | An operation returns no tables | It is in the *coming soon* list of [Resources](Resources/Catalogue.md#coming-soon). |
-| Empty or failing responses | The INE API may be temporarily unavailable; try again later. |
+| The assistant says the INE API is unavailable | INE is down or limiting requests for a while. Try again later. |
+| The assistant cannot find the data | INE has no data for that request; try a longer period, another table or another operation. |
 
 ## Limitations
 
 - Data depends on the INE public API; availability and response times are INE's.
-- Labels are in Spanish and English, as INE publishes them.
+- Data labels are in Spanish, as INE publishes them.
 - Tools are read-only: the server never writes or modifies anything.
 - Only operations with published tables can return data.
 - The hosted endpoint is not available yet; use the local setup.

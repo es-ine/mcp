@@ -25,30 +25,22 @@
 # See the license for specific terms. 
 # ------------------------------------------------------------------------------ 
 
-"""Flow state tracking and validation for the 5-step INE workflow.
+"""Shared catalogs and stateless validation for the INE workflow.
 
-The server ENFORCES the order of the steps in code: each step is blocked if
-the preceding ones were not completed for the same table in the same MCP
-session. This module holds the classes that remember what each client has
-queried and that verify it.
+The server does NOT remember what each client has queried and does not
+enforce the order of the steps: any query is accepted, and only identifiers
+that are malformed or unknown to INE are rejected.
+What is kept in memory here is public data, identical for every client
+(operations and tables already seen), so it is shared by all of them and
+works the same over stdio, over HTTP and across several server replicas.
 """
 
 import re
 import time
-from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Callable, Hashable, Optional
+from typing import Callable, Hashable, Optional
 
 from .cache import TTLCache
-from .config import (
-    DEFAULT_SESSION_KEY,
-    EMPTY_OPERATION_TTL,
-    INE_TABLE_URL,
-    MAX_SESSIONS,
-    SESSION_ID_HEADER,
-)
-
-if TYPE_CHECKING:  # Only needed for type hints; avoids requiring 'mcp' at runtime.
-    from mcp.server.mcpserver import Context
+from .config import EMPTY_OPERATION_TTL, INE_TABLE_URL
 
 # Format of a 'tv' filter: 'FK_Variable:Id', or 'FK_Variable:' for all values.
 TV_PATTERN = re.compile(r"^\d+:\d*$")
@@ -58,7 +50,7 @@ class OperationsCatalog:
     """Registry of the INE statistical operations seen so far.
 
     The catalog is public data, identical for every client, so a single
-    instance is shared by all sessions. Operations can be resolved either by
+    instance is shared by all of them. Operations can be resolved either by
     numeric id or by (case-insensitive) code, e.g. '25' or 'IPC'.
     """
 
@@ -85,196 +77,120 @@ class OperationsCatalog:
         oid = self._aliases.get(key.upper())
         return self._by_id.get(oid) if oid else None
 
-    def get(self, operation_id: Any) -> dict:
+    def get(self, operation_id) -> dict:
         """Returns the operation with exactly this id, or an empty dict."""
         return self._by_id.get(str(operation_id), {})
 
 
-class FlowState:
-    """Entities one client has queried, used to verify adherence to the 5-step flow.
+class TablesCatalog:
+    """Names and operations of the tables listed so far (public data, shared).
 
-    There is one instance per MCP session (see SessionStore), so what one
-    client queries never unlocks steps for another.
+    Only used to enrich the 'source' of the data. A table that this server
+    instance has not listed yet (e.g. another replica listed it) is still
+    queryable; its source then lacks the table and operation names.
     """
 
     def __init__(self) -> None:
-        """Creates an empty state (nothing queried yet)."""
-        self.tables: dict[str, dict] = {}   # table_id -> {"name", "operation_id"}
-        self.groups: dict[str, set] = {}    # table_id -> {group/variable ids}
-        self.values: dict[str, dict] = {}   # table_id -> {"fks": set, "pairs": set}
+        """Creates an empty catalog."""
+        self._tables: dict[str, dict] = {}   # table_id -> {"name", "operation_id"}
 
-    # -- Registration (called as the steps are completed) ---------------
-
-    def register_tables(self, operation_id: str, items: Optional[list]) -> None:
-        """Records the tables returned by Step 2 for an operation."""
-        for it in items or []:
-            if not isinstance(it, dict) or it.get("Id") is None:
-                continue
-            self.tables[str(it["Id"])] = {"name": it.get("Nombre"), "operation_id": operation_id}
-
-    def register_groups(self, table_id: str, items: Optional[list]) -> None:
-        """Records the variable/group ids returned by Step 3 for a table."""
-        ids = self.groups.setdefault(table_id, set())
+    def register(self, operation_id: str, items: Optional[list]) -> None:
+        """Records the tables returned by TABLAS_OPERACION for an operation."""
         for it in items or []:
             if isinstance(it, dict) and it.get("Id") is not None:
-                ids.add(str(it["Id"]))
+                self._tables[str(it["Id"])] = {"name": it.get("Nombre"), "operation_id": operation_id}
 
-    def register_values(self, table_id: str, items: Optional[list]) -> None:
-        """Records the (FK_Variable, Id) pairs returned by Step 4 for a table."""
-        reg = self.values.setdefault(table_id, {"fks": set(), "pairs": set()})
-        for it in items or []:
-            if isinstance(it, dict) and it.get("Id") is not None and it.get("FK_Variable") is not None:
-                fk, vid = str(it["FK_Variable"]), str(it["Id"])
-                reg["fks"].add(fk)
-                reg["pairs"].add((fk, vid))
-
-    def has_group(self, table_id: str, group_id: str) -> bool:
-        """True if 'group_id' was returned by Step 3 for 'table_id'."""
-        return group_id in self.groups.get(table_id, set())
-
-    # -- Verification ---------------------------------------------------
-
-    def verify_flow(self, table_id: str, current_step: int) -> Optional[dict]:
-        """Returns a BLOCKED error if any step before 'current_step' is missing for the table.
-
-        Returns None when every required previous step has been completed.
-        """
-        checks = [
-            (2, table_id not in self.tables, "ine_select_multiple_tables",
-             "table does not originate from any table search in this session",
-             'Step 2: Call ine_select_multiple_tables with candidate operation IDs (all in a SINGLE call) and choose the most suitable table by reading their names.'),
-            (3, table_id not in self.groups, "ine_select_multiple_table_groups",
-             "variables/groups for this table have not been queried",
-             'Step 3: Call ine_select_multiple_table_groups with the selected table ID to identify variables/groups to filter by.'),
-            (4, table_id not in self.values, "ine_select_multiple_values",
-             "values for variables in this table have not been queried",
-             "Step 4: Call ine_select_multiple_values (SINGLE call, all groups) using the 'Id' of each variable as 'group_id'."),
-        ]
-        for step, missing, tool, reason, next_step_desc in checks:
-            if step < current_step and missing:
-                return {
-                    "table_id": table_id,
-                    "error": (f"BLOCKED: Cannot execute step {current_step} without completing "
-                              f"step {step} ({tool}) for table '{table_id}': {reason}."),
-                    "required_step": step,
-                    "next_step": next_step_desc,
-                }
-        return None
-
-    def validate_tv(self, table_id: str, tv: list[str]) -> Optional[str]:
-        """Validates 'tv' filters for format and, if values were fetched, for existence.
-
-        Returns an error message, or None if every filter is valid.
-        """
-        reg = self.values.get(table_id)
-        groups = self.groups.get(table_id, set())
-        for raw in tv:
-            f = raw.strip()
-            if not TV_PATTERN.match(f):
-                return (f"Filter '{raw}' does not match format 'FK_Variable:Id' (e.g., '115:31', or '18:' "
-                        f"for all values of variable 18).")
-            if not reg:
-                continue
-            fk, _, vid = f.partition(":")
-
-            # A group Id is only a mistake when it is not ALSO a real FK_Variable of
-            # the queried values: both numbering spaces can overlap.
-            if fk in groups and fk not in reg["fks"]:
-                return (
-                    f"FATAL ERROR IN FILTER '{f}': You used the Group ID ('{fk}') instead of the 'FK_Variable'. "
-                    f"The INE API strictly requires the 'FK_Variable' field returned inside the value objects "
-                    f"of 'ine_select_multiple_values' (Step 4), NOT the group or variable ID. "
-                    f"Please look back at Step 4 results, extract the correct 'FK_Variable' (e.g. 115), and retry with 'FK_Variable:Id'."
-                )
-
-            if fk not in reg["fks"]:
-                return (
-                    f"In filter '{f}', variable/FK '{fk}' was not found in queried values for table {table_id}. "
-                    f"Ensure you are using the exact 'FK_Variable' property from Step 4 response."
-                )
-
-            if vid and (fk, vid) not in reg["pairs"]:
-                return (f"In filter '{f}', value '{vid}' does not exist for variable '{fk}' in table "
-                        f"{table_id}. Use an 'Id' returned by ine_select_multiple_values.")
-        return None
-
-    # -- Output ---------------------------------------------------------
-
-    def build_source(
-        self, table_id: str, tv: list[str], period: str, catalog: OperationsCatalog
-    ) -> dict:
-        """Builds the 'source' object (operation, table with public URL, filters, period).
-
-        Args:
-            table_id: Table the data comes from.
-            tv: Filters applied to the query.
-            period: Human-readable description of the applied period.
-            catalog: Operations catalog used to look up the operation name.
-        """
-        table = self.tables.get(table_id, {})
-        op_id = table.get("operation_id")
-        op = catalog.get(op_id) if op_id is not None else {}
-        return {
-            "operation": {"id": op.get("id", op_id), "name": op.get("name")},
-            "table": {
-                "id": table_id,
-                "name": table.get("name"),
-                "url": INE_TABLE_URL.format(table_id=table_id),
-            },
-            "applied_filters": tv,
-            "period": period,
-        }
+    def get(self, table_id: str) -> dict:
+        """Returns {'name', 'operation_id'} for a known table, or an empty dict."""
+        return self._tables.get(str(table_id), {})
 
 
-class SessionStore:
-    """Keeps one FlowState per MCP session, evicting the least recently used.
+def build_source(
+    table_id: str,
+    tv: list[str],
+    period: str,
+    tables: TablesCatalog,
+    operations: OperationsCatalog,
+) -> dict:
+    """Builds the 'source' object (operation, table with public URL, filters, period).
 
-    Bounded so a long-running HTTP server does not grow without limit.
+    Args:
+        table_id: Table the data comes from.
+        tv: Filters applied to the query.
+        period: Human-readable description of the applied period.
+        tables: Shared tables catalog (table name and operation).
+        operations: Shared operations catalog (operation name).
     """
+    table = tables.get(table_id)
+    op_id = table.get("operation_id")
+    op = operations.get(op_id) if op_id is not None else {}
+    return {
+        "operation": {"id": op.get("id", op_id), "name": op.get("name")},
+        "table": {
+            "id": table_id,
+            "name": table.get("name"),
+            "url": INE_TABLE_URL.format(table_id=table_id),
+        },
+        "applied_filters": tv,
+        "period": period,
+    }
 
-    def __init__(
-        self,
-        max_sessions: int = MAX_SESSIONS,
-        header_name: str = SESSION_ID_HEADER,
-    ) -> None:
-        """Creates an empty store.
 
-        Args:
-            max_sessions: Maximum number of sessions kept in memory.
-            header_name: HTTP header that carries the session id.
-        """
-        self._max_sessions = max_sessions
-        self._header_name = header_name
-        self._sessions: "OrderedDict[str, FlowState]" = OrderedDict()  # LRU first
+# ---------------------------------------------------------------------------
+# Stateless validation of 'tv' filters
+# ---------------------------------------------------------------------------
 
-    def _session_key(self, ctx: Optional["Context"]) -> str:
-        """Returns the session id of the request, or the default key if none."""
-        if ctx is None:
-            return DEFAULT_SESSION_KEY
-        try:
-            headers = ctx.headers
-        except Exception:
-            return DEFAULT_SESSION_KEY
-        if not headers:
-            return DEFAULT_SESSION_KEY
-        return headers.get(self._header_name) or DEFAULT_SESSION_KEY
+def check_tv_format(tv: list[str]) -> Optional[str]:
+    """Returns an error message if a 'tv' filter is malformed, or None if all are well formed."""
+    for raw in tv:
+        if not TV_PATTERN.match(raw.strip()):
+            return (f"Filter '{raw}' does not match format 'FK_Variable:Id' (e.g., '115:31', or '18:' "
+                    f"for all values of variable 18).")
+    return None
 
-    def get_state(self, ctx: Optional["Context"]) -> FlowState:
-        """Returns the flow state of the session that issued the current request.
 
-        Over Streamable HTTP the session is identified by the 'mcp-session-id'
-        header. Over stdio (one client per process), or when the transport
-        carries no session id, a single default state is used.
-        """
-        key = self._session_key(ctx)
-        state = self._sessions.get(key)
-        if state is None:
-            state = self._sessions[key] = FlowState()
-            while len(self._sessions) > self._max_sessions:
-                self._sessions.popitem(last=False)
-        else:
-            self._sessions.move_to_end(key)
-        return state
+def diagnose_tv(
+    table_id: str,
+    tv: list[str],
+    group_ids: set[str],
+    values: list[dict],
+) -> Optional[str]:
+    """Explains why INE rejected some 'tv' filters, using the table's own metadata.
+
+    Used only after INE refused a data request: INE answers HTTP 500 to
+    unknown identifiers, which is otherwise indistinguishable from an outage.
+
+    Args:
+        table_id: Table queried.
+        tv: Filters sent.
+        group_ids: Ids of the table's variables (GRUPOS_TABLA).
+        values: Value objects of all those variables (VALORES_GRUPOSTABLA, det=0).
+
+    Returns:
+        A message describing the first invalid filter, or None if all are valid.
+    """
+    fks = {str(v["FK_Variable"]) for v in values if v.get("FK_Variable") is not None}
+    pairs = {(str(v["FK_Variable"]), str(v["Id"])) for v in values
+             if v.get("FK_Variable") is not None and v.get("Id") is not None}
+    for raw in tv:
+        f = raw.strip()
+        fk, _, vid = f.partition(":")
+
+        # A group Id is only a mistake when it is not ALSO a real FK_Variable:
+        # both numbering spaces can overlap.
+        if fk in group_ids and fk not in fks:
+            return (
+                f"In filter '{f}' you used the variable/group Id ('{fk}') from "
+                f"ine_select_multiple_table_groups instead of 'FK_Variable'. Build each pair from "
+                f"the value objects returned by ine_select_multiple_values: 'FK_Variable:Id'."
+            )
+        if fk not in fks:
+            return (f"In filter '{f}', variable '{fk}' is not a variable of table {table_id}. "
+                    f"Use the 'FK_Variable' returned by ine_select_multiple_values for this table.")
+        if vid and (fk, vid) not in pairs:
+            return (f"In filter '{f}', value '{vid}' does not exist for variable '{fk}' in table "
+                    f"{table_id}. Use an 'Id' returned by ine_select_multiple_values.")
+    return None
 
 
 class EmptyOperationsRegistry:
@@ -300,7 +216,7 @@ class EmptyOperationsRegistry:
 
     def mark(self, key: Hashable) -> None:
         """Remembers that the operation identified by 'key' returned no tables."""
-        self._cache.set(key, True)
+        self._cache.set(key, True, self._ttl)
 
     def is_known_empty(self, key: Hashable) -> bool:
         """True if 'key' was marked as empty and the entry has not expired."""

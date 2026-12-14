@@ -39,8 +39,10 @@ import pytest
 from ine_mcp.client import (
     INE_PAGE_SIZE,
     INEClient,
+    RETRY_NEXT_STEP,
+    UNRETRIED_NEXT_STEP,
+    describe_api_error,
     endpoint_supports_pagination,
-    handle_api_error,
 )
 
 
@@ -64,9 +66,10 @@ class PagedClient(INEClient):
 class FakeResponse:
     """Minimal stand-in for httpx.Response."""
 
-    def __init__(self, status_code, payload=None):
+    def __init__(self, status_code, payload=None, headers=None):
         self.status_code = status_code
         self.payload = payload
+        self.headers = headers or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -215,15 +218,70 @@ def _status_error(code):
     return httpx.HTTPStatusError("error", request=request, response=response)
 
 
-def test_handle_api_error_for_http_statuses():
-    assert handle_api_error(_status_error(404)).startswith("Error 404")
-    assert handle_api_error(_status_error(400)).startswith("Error 400")
-    assert handle_api_error(_status_error(429)).startswith("Error 429")
-    assert "INE servers" in handle_api_error(_status_error(502))
+@pytest.mark.parametrize("code,status,retryable", [
+    (404, "not_found", False),
+    (400, "bad_request", False),
+    (429, "rate_limited", True),
+    (500, "upstream_error", True),
+    (502, "unavailable", True),
+    (503, "unavailable", True),
+])
+def test_describe_api_error_for_http_statuses(code, status, retryable):
+    error = describe_api_error(_status_error(code))
+    assert error["error"].startswith(f"Error {code}")
+    assert error["status"] == status
+    assert error["retryable"] is retryable
+    assert error["http_status"] == code
+    assert ("next_step" in error) is retryable
 
 
-def test_handle_api_error_for_network_and_parsing_problems():
-    assert "Timeout" in handle_api_error(httpx.ReadTimeout("x"))
-    assert "Connection error" in handle_api_error(httpx.ConnectError("x"))
-    assert "not valid JSON" in handle_api_error(json.JSONDecodeError("x", "doc", 0))
-    assert "Unexpected error (KeyError)" in handle_api_error(KeyError("k"))
+def test_describe_api_error_for_network_and_parsing_problems():
+    cases = [
+        (httpx.ReadTimeout("x"), "timeout", True, "Timeout"),
+        (httpx.ConnectError("x"), "unavailable", True, "Connection error"),
+        (json.JSONDecodeError("x", "doc", 0), "invalid_response", True, "not valid JSON"),
+        (KeyError("k"), "unexpected", False, "Unexpected error (KeyError)"),
+    ]
+    for exc, status, retryable, text in cases:
+        error = describe_api_error(exc)
+        assert (error["status"], error["retryable"]) == (status, retryable)
+        assert text in error["error"]
+
+
+def test_retryable_errors_say_it_is_not_a_lack_of_data():
+    assert "NOT a lack of data" in RETRY_NEXT_STEP
+    assert "NOT a lack of data" in UNRETRIED_NEXT_STEP
+
+
+@pytest.mark.parametrize("error,retried", [
+    (_status_error(429), True), (_status_error(502), True), (_status_error(503), True),
+    (httpx.ReadTimeout("x"), True), (httpx.ConnectError("x"), True),
+    (_status_error(500), False), (json.JSONDecodeError("x", "doc", 0), False),
+])
+def test_already_retried_is_only_claimed_when_the_client_retried(error, retried):
+    next_step = describe_api_error(error)["next_step"]
+    assert ("already retried" in next_step) is retried
+
+
+# ---------------------------------------------------------------------------
+# Metadata cache and Retry-After
+# ---------------------------------------------------------------------------
+
+def test_get_with_ttl_caches_non_empty_responses():
+    client = make_client([FakeResponse(200, [1]), FakeResponse(200, [2])])
+    assert asyncio.run(client.get("X", [("det", "0")], ttl=60)) == [1]
+    assert asyncio.run(client.get("X", [("det", "0")], ttl=60)) == [1]
+    assert client._http.calls == 1
+
+
+def test_get_with_ttl_does_not_cache_empty_responses():
+    client = make_client([FakeResponse(200, []), FakeResponse(200, [2])])
+    assert asyncio.run(client.get("X", ttl=60)) == []
+    assert asyncio.run(client.get("X", ttl=60)) == [2]
+
+
+def test_retry_after_header_is_honoured_and_capped():
+    client = INEClient(backoff_base=1.0)
+    assert client._retry_delay(0, FakeResponse(429, headers={"Retry-After": "3"})) == 3.0
+    assert client._retry_delay(0, FakeResponse(429, headers={"Retry-After": "999"})) == 10.0
+    assert client._retry_delay(2, FakeResponse(429, headers={"Retry-After": "soon"})) == 4.0

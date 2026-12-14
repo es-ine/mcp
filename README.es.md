@@ -26,7 +26,7 @@ Un servidor del [Model Context Protocol](https://modelcontextprotocol.io) para l
 
 Da a tu asistente de IA acceso directo a las estadísticas oficiales del INE.
 
-Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, Zed y otros) consulte la API JSON pública del **INE** (Instituto Nacional de Estadística, Statistics Spain). Pregunta en lenguaje natural, por ejemplo *"¿Cuál fue la tasa de paro de los hombres en Murcia en los últimos cuatro trimestres?"*, y el asistente encontrará la operación estadística adecuada, elegirá la tabla, resolverá los filtros y responderá con las cifras y un enlace a la tabla oficial del INE.
+Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code, Windsurf, Gemini CLI, opencode, Zed y otros) consulte la API JSON pública del **INE** (Instituto Nacional de Estadística, Statistics Spain). Pregunta en lenguaje natural, por ejemplo *"¿Cuál fue la tasa de paro de los hombres en Murcia en los últimos cuatro trimestres?"*, y el asistente encontrará la operación estadística adecuada, elegirá la tabla, resolverá los filtros y responderá con las cifras y un enlace a la tabla oficial del INE.
 
 | | |
 | --- | --- |
@@ -40,8 +40,8 @@ Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code,
 **Por qué usarlo**
 
 - **Datos reales, no memoria.** Cada cifra se obtiene de la API del INE en el momento de la consulta.
-- **Un camino guiado.** Hay que llamar a cinco herramientas en orden; el servidor rechaza los pasos omitidos y los identificadores que no ha devuelto él mismo.
-- **Siempre con fuente.** Cada resultado incluye la operación, la tabla, su URL pública y los filtros aplicados.
+- **Un camino guiado, no obligatorio.** Cinco herramientas pensadas para llamarse en orden: cada una devuelve los identificadores que necesita la siguiente. El servidor no impone el orden, así que cualquier herramienta acepta cualquier consulta.
+- **Siempre con fuente.** Cada resultado incluye el ID de la tabla, su URL pública, los filtros y el periodo aplicados, junto con el mensaje final del INE (con las fuentes) con el que debe cerrarse cada respuesta; la operación y el nombre de la tabla se añaden cuando el servidor ha listado esa tabla en el paso 2.
 - **Rápido.** Cada paso admite varias peticiones a la vez y las resuelve en paralelo.
 
 ## Contenido
@@ -53,7 +53,6 @@ Este servidor permite que cualquier cliente MCP (Claude, Codex, Cursor, VS Code,
   - [Conectar un cliente](#conectar-un-cliente)
 - [Preguntas de ejemplo](#preguntas-de-ejemplo)
 - [Herramientas disponibles](#herramientas-disponibles)
-  - [Orden obligatorio](#orden-obligatorio)
 - [Operaciones disponibles](#operaciones-disponibles)
 - [Desarrollo](#desarrollo)
 - [Solución de problemas](#solución-de-problemas)
@@ -187,6 +186,23 @@ args = ["run", "--directory", "/path/to/ine-mcp", "ine-mcp"]
 
 </details>
 
+<details>
+<summary>opencode (<code>~/.config/opencode/opencode.jsonc</code>): clave <code>mcp</code> con <code>type</code> y un array de comando</summary>
+
+```json
+{
+	"mcp": {
+		"ine": {
+			"type": "local",
+			"command": ["uv", "run", "--directory", "/path/to/ine-mcp", "ine-mcp"],
+			"enabled": true
+		}
+	}
+}
+```
+
+</details>
+
 ## Preguntas de ejemplo
 
 - "¿Cuál fue la tasa del IPC en Madrid durante el último año?"
@@ -242,20 +258,9 @@ sequenceDiagram
     S-->>A: observaciones + fuente (URL de la tabla, filtros, periodo)
 ```
 
-Cada paso solo acepta identificadores devueltos por los anteriores; si se omite un paso, el servidor responde `BLOCKED`.
+Cada paso devuelve los identificadores que necesita el siguiente. El orden es recomendado, no obligatorio: cualquier herramienta se puede llamar con cualquier identificador. Un identificador que el INE no conoce se rechaza con una explicación.
 
 Las cinco herramientas están anotadas con `readOnlyHint` y `openWorldHint`. Las cuatro primeras están además marcadas como idempotentes.
-
-### Orden obligatorio
-
-La secuencia se comprueba en código y la comprobación no se puede desactivar. Una llamada que llega demasiado pronto devuelve un error que empieza por `BLOCKED`, indica el paso que falta y dice a qué herramienta llamar a continuación.
-
-| Paso | Se acepta solo si |
-| --- | --- |
-| 2 | El ID o código de la operación existe en el catálogo de operaciones. |
-| 3 | La tabla fue devuelta por el paso 2. |
-| 4 | Las variables de la tabla se consultaron en el paso 3 y `group_id` es una de ellas. |
-| 5 | Los pasos 2 a 4 están completos para la tabla, y cada filtro `tv` está bien formado y coincide con un valor devuelto por el paso 4. |
 
 ## Operaciones disponibles
 
@@ -271,11 +276,19 @@ El servidor es un paquete pequeño en `src/ine_mcp/`:
 | --- | --- |
 | `server.py` | Punto de entrada (`ine-mcp`) y selección del transporte. |
 | `tools.py` | La instancia del servidor MCP y las cinco herramientas. |
-| `state.py` | Estado del flujo por sesión y validación del orden de los cinco pasos y de los filtros `tv`. |
-| `client.py`, `cache.py` | Cliente HTTP de la API del INE y caché TTL en memoria. |
+| `state.py` | Catálogos compartidos de datos públicos (operaciones, tablas) y validación sin estado de los filtros `tv`. |
+| `client.py`, `cache.py` | Cliente HTTP de la API del INE (reintentos, caché, errores estructurados) y caché TTL en memoria. |
 | `models.py`, `utils.py`, `config.py` | Modelos de entrada, filtrado de respuestas y configuración. |
 
 `Resources/ine_mcp_instructions.md` es la guía de uso que el servidor envía al cliente; está incluida en el paquete.
+
+`skills/workflow/SKILL.md` es el mismo flujo en formato [Agent Skill](https://agentskills.io). Es opcional: basta con conectar el servidor, porque el servidor ya envía estas reglas al cliente. Instalar la skill solo ayuda a que el asistente recurra antes al INE. No se carga por MCP; se instala en el cliente:
+
+- **Claude (web, escritorio, móvil):** comprime la carpeta `skills/workflow` en un zip y súbela en la sección de skills de los ajustes.
+- **Claude Code:** copia `skills/workflow` en `.claude/skills/` (proyecto) o en `~/.claude/skills/` (todos los proyectos).
+- **Otros clientes:** cópiala en el directorio de skills del cliente.
+
+Las instrucciones del servidor son la fuente de verdad; `tests/test_skill.py` comprueba que la skill cumple el formato y no se desvía de ellas.
 
 Ejecuta las pruebas:
 
@@ -289,12 +302,13 @@ uv run pytest
 | --- | --- |
 | El servidor no aparece en el cliente | Comprueba que `/path/to/ine-mcp` es una ruta absoluta y reinicia el cliente por completo. |
 | Una operación no devuelve tablas | Está en la lista de *próximamente* de [Resources](Resources/Catalogue.es.md#próximamente). |
-| Respuestas vacías o con error | La API del INE puede no estar disponible temporalmente; inténtalo de nuevo más tarde. |
+| El asistente dice que la API del INE no está disponible | El INE está caído o limitando peticiones durante un rato. Inténtalo más tarde. |
+| El asistente no encuentra el dato | El INE no tiene datos para esa petición; prueba un periodo más largo, otra tabla u otra operación. |
 
 ## Limitaciones
 
 - Los datos dependen de la API pública del INE; la disponibilidad y los tiempos de respuesta son los del INE.
-- Las etiquetas están en español e inglés, tal como las publica el INE.
+- Las etiquetas de los datos están en español, tal como las publica el INE.
 - Las herramientas son de solo lectura: el servidor nunca escribe ni modifica nada.
 - Solo las operaciones con tablas publicadas pueden devolver datos.
 - El endpoint alojado todavía no está disponible; usa la instalación local.

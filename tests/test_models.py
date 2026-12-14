@@ -35,6 +35,8 @@ from ine_mcp.models import (
     SelectOperationInput,
     SelectTableInput,
     TableDataFilterItem,
+    TableGroupFilterItem,
+    TableValueFilterItem,
 )
 
 
@@ -75,3 +77,31 @@ def test_tip_only_accepts_a_am_or_m():
     assert SelectMultipleTableDataInput(requests=[request], tip="AM").tip == "AM"
     with pytest.raises(ValidationError):
         SelectMultipleTableDataInput(requests=[request], tip="X")
+
+
+@pytest.mark.parametrize("bad_value", ["", "../70", "50913/extra", "abc", "70 1"])
+def test_table_and_group_ids_reject_non_numeric_values(bad_value):
+    with pytest.raises(ValidationError):
+        TableGroupFilterItem(table_id=bad_value)
+    with pytest.raises(ValidationError):
+        TableValueFilterItem(table_id="59583", group_id=bad_value)
+    with pytest.raises(ValidationError):
+        TableValueFilterItem(table_id=bad_value, group_id="70")
+    with pytest.raises(ValidationError):
+        TableDataFilterItem(table_id=bad_value, tv=["1:2"])
+
+
+# ---------------------------------------------------------------------------
+# Date ranges
+# ---------------------------------------------------------------------------
+
+def test_date_range_must_start_before_it_ends():
+    import pytest
+    from pydantic import ValidationError
+    from ine_mcp.models import TableDataFilterItem
+
+    for ok in ("20230101:20231231", "20230101", "20230101:", "20240101,20230101:20230331"):
+        assert TableDataFilterItem(table_id="1", tv=["1:1"], date=ok).date == ok
+    for bad in ("20240101:20230101", "20230101,20250101:20240101"):
+        with pytest.raises(ValidationError, match="starts after it ends"):
+            TableDataFilterItem(table_id="1", tv=["1:1"], date=bad)
